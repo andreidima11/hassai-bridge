@@ -1,5 +1,11 @@
 # Changelog — HASSAI Bridge add-on
 
+## 1.12.1
+
+### Fixed
+- **OpenAI-compatible streaming replies** — `/v1/chat/completions` with `stream: true` now emits standard `chat.completion.chunk` content deltas and a final `finish_reason` chunk for the visible answer, in addition to HASSAI activity events. External conversation agents (Home Assistant Assist, OpenAI clients) no longer receive an empty reply.
+- **Usage-only chunks with empty `choices`** — provider chunks that carry only usage/metadata (`choices: []`) are no longer forwarded to clients, where they caused an `IndexError` (`list index out of range`).
+
 ## 1.12.0
 
 ### Removed

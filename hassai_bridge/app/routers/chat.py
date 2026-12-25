@@ -4934,7 +4934,15 @@ async def chat_completions(request: Request):
                                 })
                                 async for part in flush_activity():
                                     yield part
-                            delta = data.get("choices", [{}])[0].get("delta", {})
+                            choices = data.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                # Usage-only / metadata chunks (e.g. OpenAI
+                                # stream_options.include_usage) carry `choices: []`.
+                                # Never forward them: OpenAI-compatible clients
+                                # index `choices[0]` and crash on an empty list.
+                                continue
+                            choice0 = choices[0] if isinstance(choices[0], dict) else {}
+                            delta = choice0.get("delta") or {}
                         except (json.JSONDecodeError, IndexError, KeyError):
                             yield chunk
                             continue
@@ -4942,7 +4950,7 @@ async def chat_completions(request: Request):
                         content = delta.get("content") or ""
                         reasoning = tt.delta_reasoning_text(delta)
                         tool_calls_delta = delta.get("tool_calls")
-                        finish_reason = data.get("choices", [{}])[0].get("finish_reason")
+                        finish_reason = choice0.get("finish_reason")
                         # Gemini may put thought_signature on delta itself (before tool_calls).
                         delta_extra = delta.get("extra_content") if isinstance(delta.get("extra_content"), dict) else None
                         if delta_extra and gm.is_gemini_provider(stream_call_provider):
@@ -4977,7 +4985,7 @@ async def chat_completions(request: Request):
 
                         if has_tool_calls and finish_reason:
                             # Some Gemini chunks put complete tool_calls on message, not delta.
-                            msg_tcs = (data.get("choices", [{}])[0].get("message") or {}).get("tool_calls")
+                            msg_tcs = (choice0.get("message") or {}).get("tool_calls")
                             if msg_tcs and gm.is_gemini_provider(stream_call_provider):
                                 for i, tc in enumerate(msg_tcs):
                                     idx = gm.allocate_stream_tool_index(tc, tc_accum, fallback_i=i)
@@ -5152,6 +5160,10 @@ async def chat_completions(request: Request):
                             cache_conv_id=session_id,
                         )
                         continue
+                    _reply = _visible_stream_reply(full_response)
+                    if _reply:
+                        yield _sse_content_delta(_reply)
+                    yield _sse_finish_delta("stop")
                     yield "data: [DONE]\n\n"
                     break
 
@@ -5173,6 +5185,7 @@ async def chat_completions(request: Request):
                             }],
                         })
                         yield f"data: {notice_payload}\n\n"
+                    yield _sse_finish_delta("stop")
                     yield "data: [DONE]\n\n"
                     break
 
@@ -5195,6 +5208,7 @@ async def chat_completions(request: Request):
                 if not internal_tcs:
                     for tc_chunk in tc_chunks:
                         yield tc_chunk
+                    yield _sse_finish_delta("tool_calls")
                     yield "data: [DONE]\n\n"
                     break
 
@@ -5244,6 +5258,7 @@ async def chat_completions(request: Request):
                         "Stream finalize after image generation without LLM recall (%s image(s))",
                         len(generated_attachments),
                     )
+                    yield _sse_finish_delta("stop")
                     yield "data: [DONE]\n\n"
                     break
 
@@ -5621,6 +5636,31 @@ def _sse_content_delta(content: str) -> str:
         }],
     })
     return f"data: {payload}\n\n"
+
+
+def _sse_finish_delta(reason: str = "stop") -> str:
+    """Terminal OpenAI-compatible chunk so SSE clients see a clean finish."""
+    payload = json.dumps({
+        "id": f"hassai-fin-{int(time.time())}",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": reason,
+        }],
+    })
+    return f"data: {payload}\n\n"
+
+
+def _visible_stream_reply(text: str) -> str:
+    """Final visible reply for OpenAI-compatible SSE clients (mirrors persistence)."""
+    if not text:
+        return ""
+    clean = _strip_search_markers(text) if "<<SEARCH" in text else text
+    clean = dsml.strip_dsml(clean)
+    clean = cc.strip_photo_notes(clean)
+    clean, _inline = tt.split_inline_thinking(clean)
+    return clean.strip()
 
 
 # Per-user extraction locks to prevent concurrent duplicate extractions (#6)
